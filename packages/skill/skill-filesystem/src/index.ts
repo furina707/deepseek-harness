@@ -156,6 +156,33 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (mutationToolName(actor) === undefined) return
     provider.observeHostMutation(target.displayPath)
   })
+  // An open directory handle blocks its project from being renamed or deleted
+  // for as long as the process lives. Probe after the store drops the Session
+  // so the liveness set reflects the post-disposal state.
+  ctx.on('session/disposed', () => {
+    void releaseUnusedProjectWatchers(ctx, provider)
+  })
+}
+
+/**
+ * Drop watchers for project roots that no live Session still works in.
+ * @param ctx - owner context providing the live Session store.
+ * @param provider - the provider that owns the watchers.
+ */
+async function releaseUnusedProjectWatchers(ctx: Context, provider: FileSystemSkillProvider): Promise<void> {
+  let liveProjectRoots: Set<string>
+  try {
+    liveProjectRoots = await provider.collectLiveProjectRoots()
+  } catch (error) {
+    // A failed probe must not tear down watchers a live Session may still need.
+    ctx.logger.warn(`skill-filesystem: cannot probe live projects for watcher release: ${errorMessage(error)}`)
+    return
+  }
+  try {
+    await provider.releaseProjectsIfUnused(liveProjectRoots)
+  } catch (error) {
+    ctx.logger.warn(`skill-filesystem: failed to release unused project watchers: ${errorMessage(error)}`)
+  }
 }
 
 /** Provider that maps local project/user skill roots into `ctx.skills`. */
@@ -260,6 +287,29 @@ export class FileSystemSkillProvider implements SkillProvider {
    */
   observeHostMutation(path: string): void {
     this.watchManager.observeHostMutation(path)
+  }
+
+  /**
+   * Resolve the project root of every live Session that works on the host.
+   * @returns project roots that at least one live Session still works in.
+   */
+  async collectLiveProjectRoots(): Promise<Set<string>> {
+    const roots = new Set<string>()
+    const sessions = this.ctx.get('sessions')
+    if (sessions === undefined) return roots
+    for (const session of sessions.list()) {
+      const cwd = session.header.cwd
+      if (cwd !== undefined) roots.add(await findProjectRoot(resolve(cwd), optionalFileSystem(this.ctx)))
+    }
+    return roots
+  }
+
+  /**
+   * Release watchers for every project that no live Session still works in.
+   * @param liveProjectRoots - project roots still held by live Sessions.
+   */
+  releaseProjectsIfUnused(liveProjectRoots: ReadonlySet<string>): Promise<void> {
+    return this.watchManager.releaseProjectsIfUnused(liveProjectRoots)
   }
 
   /**
@@ -380,6 +430,30 @@ class SkillWatchManager {
     if (this.closing) return
     const normalized = resolve(path)
     if (![...this.roots.values()].some(state => isPotentialSkillPath(state.root, normalized))) return
+    this.invalidate()
+  }
+
+  /**
+   * Release every watcher retained for a project root that no live Session
+   * still works in. The liveness set is authoritative: a project is dropped only
+   * when the caller proves no Session needs it, so a closing Session never
+   * evicts a watcher its siblings still rely on.
+   * @param liveProjectRoots - project roots still held by live Sessions.
+   */
+  async releaseProjectsIfUnused(liveProjectRoots: ReadonlySet<string>): Promise<void> {
+    if (this.closing) return
+    // Collect first: releaseRoot() mutates the owners of shared roots.
+    const stale = [...this.projects.keys()].filter(projectRoot => !liveProjectRoots.has(projectRoot))
+    if (stale.length === 0) return
+    const pending: Promise<void>[] = []
+    for (const projectRoot of stale) {
+      const paths = this.projects.get(projectRoot)
+      if (paths === undefined) continue
+      this.projects.delete(projectRoot)
+      const owner = `project:${projectRoot}`
+      for (const path of paths) pending.push(this.releaseRoot(path, owner))
+    }
+    await Promise.all(pending)
     this.invalidate()
   }
 

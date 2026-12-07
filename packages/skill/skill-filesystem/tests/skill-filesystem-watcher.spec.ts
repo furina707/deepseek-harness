@@ -486,4 +486,44 @@ describe('skill-filesystem watcher failures', () => {
       { code: 'EPERM', syscall: 'stat' },
     ))).not.toThrow()
   })
+
+  it('releases a project watcher once no live Session works in it', async () => {
+    const home = await tempDir('skill-watch-release')
+    const project = await tempDir('skill-watch-release-project')
+    await mkdir(join(project, '.git'), { recursive: true })
+    await writeSkill(join(project, '.agents/skills'), 'project-skill')
+
+    const ctx = new Context()
+    await ctx.plugin(SkillRegistry)
+    // A live Session set the release probe reads; empty means every project is closed.
+    const liveCwds: (string | undefined)[] = [project]
+    ctx.provide('sessions', {
+      list: () => liveCwds.map(cwd => ({ header: { cwd } })),
+    } as never)
+
+    const fiber = await ctx.plugin(SkillFileSystem, {
+      dshHome: join(home, '.dsh'),
+      agentsHome: join(home, '.agents'),
+      watch: true,
+      watchPollIntervalMs: 10,
+      watchStabilityThresholdMs: 20,
+    })
+
+    expect((await ctx.skills.list({ cwd: project })).map(skill => skill.name)).toEqual(['project-skill'])
+    await vi.waitFor(() => { expect(watcherHarness.watchers.length).toBeGreaterThanOrEqual(1) })
+    const projectWatcher = watcherHarness.watchers.find(control => control.path === join(project, '.agents/skills'))
+    if (projectWatcher === undefined) throw new Error(`expected a project root watcher, saw ${watcherHarness.watchers.map(c => c.path).join(', ')}`)
+    expect(projectWatcher.closeCalls).toBe(0)
+
+    // The project still has a live Session: disposal elsewhere must not evict it.
+    ctx.emit('session/disposed', { header: { cwd: join(home, 'other') } } as never)
+    await settle()
+    expect(projectWatcher.closeCalls).toBe(0)
+
+    liveCwds.length = 0
+    ctx.emit('session/disposed', { header: { cwd: project } } as never)
+    await vi.waitFor(() => { expect(projectWatcher.closeCalls).toBe(1) })
+
+    await fiber.dispose()
+  })
 })
